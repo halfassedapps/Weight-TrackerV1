@@ -13,7 +13,7 @@
     // we're looking at a stale cached copy, so force a real network fetch by
     // navigating to a URL the cache has never seen. Bumped on every deploy.
     (function () {
-      var BUILD_VERSION = '2026-11-19T04:12:31Z';
+      var BUILD_VERSION = '2026-11-25T13:30:05Z';
       try {
         fetch('version.json?_=' + Date.now(), { cache: 'no-store' })
           .then(function (res) { return res.ok ? res.json() : null; })
@@ -484,6 +484,20 @@
       try { localStorage.setItem(LS_HEIGHT_IN_KEY, String(n)); } catch (_) {}
     }
 
+    // How far (lbs, either direction) weight can drift from the goal while
+    // still counting as "maintaining" — the ± width of the maintenance band
+    // drawn on the Weight chart and used by maintenanceDoseGuidance. Admin-
+    // only, 0.5 lb increments (see WeightChart's inline editor).
+    const LS_MAINT_DRIFT_LBS_KEY = 'weight-tracker-maintenance-drift-lbs';
+    function lsLoadMaintDriftLbs() {
+      const raw = localStorage.getItem(LS_MAINT_DRIFT_LBS_KEY);
+      const n = raw != null ? Number(raw) : NaN;
+      return Number.isFinite(n) && n > 0 ? n : MAINTENANCE_DRIFT_LBS_DEFAULT;
+    }
+    function lsSaveMaintDriftLbs(n) {
+      try { localStorage.setItem(LS_MAINT_DRIFT_LBS_KEY, String(n)); } catch (_) {}
+    }
+
     // Append-only log of Maintenance Mode toggles — {date, action: 'start'|'stop', doseMg}.
     // maintenanceMode/maintenanceSince/maintenanceEntryDoseMg/maintenancePeriods are all
     // derived from this (see deriveMaintenanceState) rather than stored separately, so
@@ -652,7 +666,7 @@
     }
 
     /* ─── GitHub Gist sync ───────────────────────────────────────────────────── */
-    function parseGistPayload({ meta, entries = [], injections = [], injSchedule = [], calories = [], intervalsActivities = null, calorieTargets = [], proteinTargets = [], bloodPressure = [], weightAnnotations = [], goalLbs, heightIn, maintenanceHistory = [], bmrProfile = null }) {
+    function parseGistPayload({ meta, entries = [], injections = [], injSchedule = [], calories = [], intervalsActivities = null, calorieTargets = [], proteinTargets = [], bloodPressure = [], weightAnnotations = [], goalLbs, heightIn, maintenanceHistory = [], bmrProfile = null, maintenanceDriftLbs }) {
       const seen = new Set();
       const daily = entries
         .filter(e => e.date && e.wKg != null)
@@ -681,6 +695,8 @@
           : [],
         goalLbs: typeof goalLbs === 'number' && goalLbs > 0 ? goalLbs : GOAL_LBS_DEFAULT,
         heightIn: typeof heightIn === 'number' && heightIn > 0 ? heightIn : HEIGHT_IN_DEFAULT,
+        maintenanceDriftLbs: typeof maintenanceDriftLbs === 'number' && maintenanceDriftLbs > 0
+          ? maintenanceDriftLbs : MAINTENANCE_DRIFT_LBS_DEFAULT,
         maintenanceHistory: Array.isArray(maintenanceHistory)
           ? maintenanceHistory.filter(h => h.date && (h.action === 'start' || h.action === 'stop') && h.doseMg != null)
             .sort((a, b) => a.date.localeCompare(b.date))
@@ -748,10 +764,10 @@
     // write, same as calorieTargets/proteinTargets — this is a full-content PATCH
     // of weight-data.json, so any field the caller omits here is deleted from the
     // Gist, not merely left unmodified.
-    async function patchGist(gistId, pat, rows, meta, injections, injSchedule = [], calories = [], calorieTargets = [], proteinTargets = [], bloodPressure = [], intervalsActivities = null, weightAnnotations = [], goalLbs = GOAL_LBS_DEFAULT, heightIn = HEIGHT_IN_DEFAULT, maintenanceHistory = [], bmrProfile = null) {
+    async function patchGist(gistId, pat, rows, meta, injections, injSchedule = [], calories = [], calorieTargets = [], proteinTargets = [], bloodPressure = [], intervalsActivities = null, weightAnnotations = [], goalLbs = GOAL_LBS_DEFAULT, heightIn = HEIGHT_IN_DEFAULT, maintenanceHistory = [], bmrProfile = null, maintenanceDriftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT) {
       const payload = {
         version: 1, savedAt: new Date().toISOString(), meta,
-        injSchedule, goalLbs, heightIn,
+        injSchedule, goalLbs, heightIn, maintenanceDriftLbs,
         maintenanceHistory: maintenanceHistory.map(({ date, action, doseMg }) => ({ date, action, doseMg })),
         bmrProfile: bmrProfile ? { age: bmrProfile.age, sex: bmrProfile.sex, activityLevel: bmrProfile.activityLevel } : null,
         injections: injections.map(serializeInjEntry),
@@ -3822,7 +3838,7 @@
     /* ─── Dose Panel ──────────────────────────────────────────────────────────── */
     // Standalone component for the dose recommendation, calculator, and syringe.
     // Extracted from PkChart so it can live in the "Dosing" tab independently.
-    function DosePanel({ rows, injections, injSchedule, isAdmin, onSaveSchedule, calories, calorieTargets, onSaveCalorieTargets, intervalsCalories, pendingSurvey, doseHold, setDoseHold, maintenanceMode, maintenanceSince, heightIn, bmrProfile, onSaveBmrProfile, measuredTdee }) {
+    function DosePanel({ rows, injections, injSchedule, isAdmin, onSaveSchedule, calories, calorieTargets, onSaveCalorieTargets, intervalsCalories, pendingSurvey, doseHold, setDoseHold, maintenanceMode, maintenanceSince, heightIn, bmrProfile, onSaveBmrProfile, measuredTdee, maintenanceDriftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT }) {
       const [showCalc,     setShowCalc]     = useState(false);
       // Maintenance Mode's calorie-adjustment option — same shape as
       // GoalBanner's own calEditing/calDraft/calSaving/calErr state.
@@ -3962,7 +3978,7 @@
       const maintDaysSinceStart = maintenanceMode && maintenanceSince
         ? Math.floor((new Date().setHours(12, 0, 0, 0) - new Date(maintenanceSince + 'T12:00:00').getTime()) / 86400000) : null;
       const maintGuidance = maintenanceMode
-        ? maintenanceDoseGuidance(recent.twoWeekLoss, weeklyDose, maintDoseChangeHold, maintDaysSinceChange, maintDaysSinceStart)
+        ? maintenanceDoseGuidance(recent.twoWeekLoss, weeklyDose, maintDoseChangeHold, maintDaysSinceChange, maintDaysSinceStart, maintenanceDriftLbs)
         : null;
       // Calorie intake is the other of Maintenance Mode's two co-equal
       // levers (see maintenanceCalorieSuggestion) — shown alongside dose
@@ -4436,7 +4452,7 @@
     // is already worth flagging here. twoWeekLoss is already a diff of two
     // 7-day moving averages, so ordinary daily water-weight swings are
     // damped out before this threshold ever sees them.
-    const MAINTENANCE_DRIFT_LBS = 2;
+    const MAINTENANCE_DRIFT_LBS_DEFAULT = 2;
     // How much the raw 14-day measured-TDEE average has to move before the
     // *displayed* number is allowed to change (see stickyMeasuredTdee) — a
     // single unusual day sliding into/out of the window is ~1/14 of the
@@ -4496,7 +4512,7 @@
     // started. The >8 / 5-8 lbs/2wk bands mirror doseGuidance's own safety
     // bands for the loss direction — gaining that fast is just as worth a
     // prescriber call as losing that fast.
-    function maintenanceDoseGuidance(twoWeekLbs, currentDoseMg, doseChangeHold, daysSinceChange, daysSinceMaintenanceStart) {
+    function maintenanceDoseGuidance(twoWeekLbs, currentDoseMg, doseChangeHold, daysSinceChange, daysSinceMaintenanceStart, driftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT) {
       // Checked before doseChangeHold — the instant Maintenance Mode starts,
       // the 2-week trend is still measuring the tail end of active loss, not
       // how the held dose is actually doing, regardless of whether a dose
@@ -4528,10 +4544,10 @@
       if (twoWeekLbs <= -5) {
         return { action: 'monitor', color: '#ff9500', bg: '#fff8ee', label: 'Hold — monitor closely', note: `Gaining 5–8 lbs/2wk` };
       }
-      if (Math.abs(twoWeekLbs) < MAINTENANCE_DRIFT_LBS) {
+      if (Math.abs(twoWeekLbs) < driftLbs) {
         return { action: 'stay', color: '#34c759', bg: '#f0fdf4', label: 'Stay at your dose', note: `Holding steady` };
       }
-      if (twoWeekLbs >= MAINTENANCE_DRIFT_LBS) {
+      if (twoWeekLbs >= driftLbs) {
         if (currentDoseMg <= MIN_MAINTENANCE_DOSE_MG) {
           return {
             action: 'floor', color: '#34c759', bg: '#f0fdf4', label: `Stay at ${MIN_MAINTENANCE_DOSE_MG} mg`,
@@ -4544,7 +4560,7 @@
           label: 'Consider ↓ dose', note: `Still trending down ${twoWeekLbs.toFixed(1)} lbs/2wk`,
         };
       }
-      // twoWeekLbs <= -MAINTENANCE_DRIFT_LBS (and milder than the -5 monitor band above): gaining
+      // twoWeekLbs <= -driftLbs (and milder than the -5 monitor band above): gaining
       if (currentDoseMg >= MAX_DOSE_MG) {
         return { action: 'ceiling', color: '#ff9500', bg: '#fff8ee', label: `Already at ${MAX_DOSE_MG} mg`, note: `Max dose reached — talk to your prescriber` };
       }
@@ -4731,7 +4747,8 @@
     function GoalBanner({ rows, goalLbs = GOAL_LBS_DEFAULT, injections, injSchedule, isAdmin,
                            maintenanceHistory = [], onToggleMaintenanceMode,
                            calorieTargets, onSaveCalorieTargets,
-                           heightIn, bmrProfile, onSaveBmrProfile, measuredTdee }) {
+                           heightIn, bmrProfile, onSaveBmrProfile, measuredTdee,
+                           maintenanceDriftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT }) {
       const [dismissed, setDismissed] = useState(() => {
         try { return JSON.parse(localStorage.getItem(LS_GOAL_BANNER_DISMISS_KEY) || 'null'); }
         catch (_) { return null; }
@@ -4894,7 +4911,7 @@
       const daysSinceMaintenanceStart = maintenanceSince
         ? Math.floor((todayMsForMaint - new Date(maintenanceSince + 'T12:00:00').getTime()) / 86400000) : null;
       const maintGuidance = maintenanceMode
-        ? maintenanceDoseGuidance(twoWeekLoss, currentDoseMg, doseChangeHold, daysSinceDoseChange, daysSinceMaintenanceStart)
+        ? maintenanceDoseGuidance(twoWeekLoss, currentDoseMg, doseChangeHold, daysSinceDoseChange, daysSinceMaintenanceStart, maintenanceDriftLbs)
         : null;
 
       let maint;
@@ -4910,13 +4927,13 @@
           line1: `Maintaining — 14-day avg is ${windowAvgStr} lbs.`,
           line2: `Trend guidance kicks in once there's ~3 weeks of history.`,
         };
-      } else if (twoWeekLoss >= MAINTENANCE_DRIFT_LBS) {
+      } else if (twoWeekLoss >= maintenanceDriftLbs) {
         maint = {
           emoji: '📉',
           line1: `Still trending down — 14-day avg is ${windowAvgStr} lbs, down ${twoWeekLoss.toFixed(1)} lbs over 2 weeks.`,
           line2: `Talk to your prescriber about stepping down dose, or add some calories back in to hold here.`,
         };
-      } else if (twoWeekLoss <= -MAINTENANCE_DRIFT_LBS) {
+      } else if (twoWeekLoss <= -maintenanceDriftLbs) {
         maint = {
           emoji: '📈',
           line1: `Trending back up — 14-day avg is ${windowAvgStr} lbs, up ${Math.abs(twoWeekLoss).toFixed(1)} lbs over 2 weeks.`,
@@ -5280,6 +5297,7 @@
     function WeightChart({ rows, injections, injSchedule, annotations = [], isAdmin, onSaveAnnotation, onDeleteAnnotation,
                             goalLbs = GOAL_LBS_DEFAULT, onSaveGoal, heightIn = HEIGHT_IN_DEFAULT, onSaveHeight,
                             maintenanceHistory = [], onToggleMaintenanceMode,
+                            maintenanceDriftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT, onSaveMaintenanceDriftLbs,
                             deepLinkParams, forceHideInjections = false }) {
       if (!rows || rows.length < 2) return null;
       const [goalTip, setGoalTip] = useState(false);
@@ -5294,6 +5312,8 @@
       const [goalInputFocused, setGoalInputFocused] = useState(false);
       const [editingHeight, setEditingHeight] = useState(false);
       const [heightDraft, setHeightDraft] = useState(() => String(heightIn));
+      const [editingDrift, setEditingDrift] = useState(false);
+      const [driftDraft, setDriftDraft] = useState(() => String(maintenanceDriftLbs));
       const [viewMode, setViewMode] = useState(() => deepLinkParams?.view || localStorage.getItem(LS_WEIGHT_VIEW_MODE_KEY) || 'graph'); // 'graph' | 'table'
       useEffect(() => { try { localStorage.setItem(LS_WEIGHT_VIEW_MODE_KEY, viewMode); } catch (_) {} }, [viewMode]);
       const [showInjectionsPref, setShowInjectionsPref] = useState(
@@ -5678,6 +5698,16 @@
         todayMs + FUTURE_BUFFER_DAYS * 86400000
       );
       const weightMaintMarkers = visibleMaintMarkers(maintenanceHistory, viewStartMs, endMs);
+      // deriveMaintenanceState caps an ongoing period's endMs at "today" (the
+      // right cutoff for net-lbs-change math elsewhere, e.g. the Maintenance
+      // history table) — but this chart's own endMs reaches past today into
+      // the future-projection buffer, and there's no reason for the band to
+      // hand back off to a point-goal line in days that haven't happened yet
+      // while maintenance is still actively ongoing. Extend it to the
+      // chart's domain here, once, for both the goal-line band below and the
+      // weight tooltip's own "which goal applies on this date" line.
+      const chartPeriods = maintenancePeriods.map(p => p.ongoing ? { ...p, endMs } : p);
+      const modeAtMs = ms => chartPeriods.some(p => ms >= p.startMs && ms <= p.endMs) ? 'maintenance' : 'weightloss';
 
       // Chart width, in the same logical 360-unit coordinate system used
       // everywhere below (xOf/yOf/PAD/font sizes/etc.) regardless of mode —
@@ -6066,6 +6096,18 @@
         await onSaveHeight?.(n);
       };
 
+      const commitDrift = async () => {
+        const n = parseFloat(driftDraft);
+        setEditingDrift(false);
+        if (!Number.isFinite(n) || n <= 0) return;
+        // Enforce the 0.5 lb increment server-side too — the input's own
+        // step="0.5" only guides the browser's spinner, it doesn't block a
+        // typed-in value like 2.3.
+        const snapped = Math.round(n * 2) / 2;
+        if (snapped === maintenanceDriftLbs) return;
+        await onSaveMaintenanceDriftLbs?.(snapped);
+      };
+
       return (
         <div>
           {/* Stats header */}
@@ -6202,6 +6244,37 @@
                   Start Maintenance Mode
                 </button>
               )}
+            </div>
+          )}
+
+          {/* Maintenance goal range (± lbs) — admin-only, persisted to the
+              Gist alongside goalLbs/heightIn. Configures the maintenance
+              band drawn on this chart and the drift thresholds
+              maintenanceDoseGuidance uses, wherever it's shown (here, the
+              GoalBanner card, and the injection-day banner). */}
+          {isAdmin && (
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 4,
+                          padding: '4px 14px 0', fontSize: 10.5, color: '#8e8e93' }}>
+              <span>Maintenance range: ±</span>
+              {editingDrift ? (
+                <>
+                  <input type="number" step="0.5" min="0.5" value={driftDraft} autoFocus
+                         onChange={e => setDriftDraft(e.target.value)}
+                         onKeyDown={e => { if (e.key === 'Enter') commitDrift(); if (e.key === 'Escape') setEditingDrift(false); }}
+                         style={{ width: 40, fontSize: 10.5, fontWeight: 700, textAlign: 'center', borderRadius: 4,
+                                  border: '1px solid #d1d1d6', padding: '1px 2px', fontVariantNumeric: 'tabular-nums' }} />
+                  <button onClick={commitDrift} aria-label="Save maintenance range"
+                          style={{ fontSize: 11, color: '#34c759', background: 'none', border: 'none',
+                                   cursor: 'pointer', padding: 0, lineHeight: 1 }}>✓</button>
+                </>
+              ) : (
+                <span onClick={() => { setDriftDraft(String(maintenanceDriftLbs)); setEditingDrift(true); }}
+                      style={{ fontWeight: 700, color: '#3c3c43', cursor: 'pointer', textDecoration: 'underline',
+                               textDecorationStyle: 'dotted', textDecorationColor: '#8e8e93' }}>
+                  {maintenanceDriftLbs}
+                </span>
+              )}
+              <span>lbs</span>
             </div>
           )}
 
@@ -6376,12 +6449,16 @@
                 it mirrors the same yOf/goal-label math as the plot SVG's
                 own (still-present) y-axis text, so it lines up exactly at
                 scrollLeft 0 and simply masks the real labels as they
-                scroll out from underneath it. Height is capped to the plot
-                area (PAD.t+cH), not the full VH — the bottom margin holds
-                the "+ Note" button and week/month axis labels, which must
-                stay visible rather than get painted over by this overlay. */}
+                scroll out from underneath it. Covers the full chart height
+                (not just the plot area) so the week/month x-axis labels and
+                annotation pills — which belong to whichever dates have
+                scrolled under this column, not to a fixed position — get
+                masked the same way the y-axis numbers do, instead of
+                bleeding through underneath the pinned "+ Note" button's own
+                overlay (rendered separately, after this one, at a higher
+                z-index so it stays on top of this mask). */}
             {scrollMode && (
-              <svg width={PAD.l * pxPerUnit} height={(PAD.t + cH) * pxPerUnit} viewBox={`0 0 ${PAD.l} ${PAD.t + cH}`}
+              <svg width={PAD.l * pxPerUnit} height={VH * pxPerUnit} viewBox={`0 0 ${PAD.l} ${VH}`}
                    style={{ position: 'absolute', top: 0, left: 0, zIndex: 2,
                             background: '#fff', pointerEvents: 'none' }}>
                 {yTicks.map(v => (
@@ -6390,6 +6467,43 @@
                 ))}
                 <text x={PAD.l - 5} y={goalY + 3} textAnchor="end"
                       fontSize="4.5" fill="#34c759" fontWeight="600">{goalLbs}</text>
+              </svg>
+            )}
+            {/* + Note button, pinned — scrollMode's counterpart to the fit-
+                mode button inside the main (scrollable) svg below. Same
+                full-chart viewBox as that svg, so all of its PAD.l/ANNO_ROW_Y
+                math carries over unchanged; this overlay just sits on top of
+                the non-scrolling wrapper instead of inside scrollRef, so it
+                can't be scrolled out of view with the rest of the data. The
+                svg root ignores pointer events (so it doesn't block hovering
+                the chart underneath it anywhere else); the button group opts
+                back in. */}
+            {scrollMode && isAdmin && (
+              <svg width={VW * pxPerUnit} height={VH * pxPerUnit} viewBox={`0 0 ${VW} ${VH}`}
+                   style={{ position: 'absolute', top: 0, left: 0, zIndex: 3, pointerEvents: 'none' }}>
+                <g style={{ cursor: 'pointer', pointerEvents: 'auto' }} onClick={() => setAnnoModal('new')}
+                   onMouseEnter={() => setAddBtnTip(true)} onMouseLeave={() => setAddBtnTip(false)}>
+                  <circle cx={PAD.l / 2} cy={ANNO_ROW_Y + 4.5} r="6" fill="transparent" />
+                  <circle cx={PAD.l / 2} cy={ANNO_ROW_Y + 4.5} r="3.5" fill="#f0f6ff" stroke="#4a90d9" strokeWidth="0.5" />
+                  <line x1={PAD.l / 2 - 2} y1={ANNO_ROW_Y + 4.5} x2={PAD.l / 2 + 2} y2={ANNO_ROW_Y + 4.5}
+                        stroke="#4a90d9" strokeWidth="1.1" strokeLinecap="round" />
+                  <line x1={PAD.l / 2} y1={ANNO_ROW_Y + 2.5} x2={PAD.l / 2} y2={ANNO_ROW_Y + 6.5}
+                        stroke="#4a90d9" strokeWidth="1.1" strokeLinecap="round" />
+                </g>
+                {addBtnTip && (() => {
+                  const TW = 118, TH = 26, TR = 4;
+                  const tx = Math.max(2, Math.min(PAD.l / 2 - 10, VW - TW - 2));
+                  const ty = Math.max(PAD.t + 2, ANNO_ROW_Y - TH - 6);
+                  return (
+                    <g>
+                      <rect x={tx} y={ty} width={TW} height={TH} rx={TR} fill="rgba(28,28,30,.92)" />
+                      <text x={tx + 8} y={ty + 11} fontSize="5.5" fontWeight="700" fill="#fff">Add Note</text>
+                      <text x={tx + 8} y={ty + 20} fontSize="4.3" fill="rgba(255,255,255,.6)">
+                        Mark a date range, e.g. vacation
+                      </text>
+                    </g>
+                  );
+                })()}
               </svg>
             )}
             <div ref={scrollRef} className={scrollMode ? 'wc-hscroll' : undefined}
@@ -6439,15 +6553,6 @@
             {(() => {
               const segs = [];
               let cursor = viewStartMs;
-              // deriveMaintenanceState caps an ongoing period's endMs at
-              // "today" (the right cutoff for net-lbs-change math elsewhere,
-              // e.g. the Maintenance history table) — but this chart's own
-              // endMs reaches past today into the future-projection buffer,
-              // and there's no reason for the band to hand back off to a
-              // point-goal line in days that haven't happened yet while
-              // maintenance is still actively ongoing. Extend it to the
-              // chart's domain here only.
-              const chartPeriods = maintenancePeriods.map(p => p.ongoing ? { ...p, endMs } : p);
               for (const p of [...chartPeriods].sort((a, b) => a.startMs - b.startMs)) {
                 const lineEnd = Math.min(p.startMs, endMs);
                 if (lineEnd > cursor) segs.push({ start: cursor, end: lineEnd, band: false });
@@ -6457,8 +6562,8 @@
                 cursor = Math.max(cursor, bandEnd, Math.min(p.endMs, endMs));
               }
               if (cursor < endMs) segs.push({ start: cursor, end: endMs, band: false });
-              const bandTopY = yOf(goalLbs + MAINTENANCE_DRIFT_LBS);
-              const bandBotY = yOf(goalLbs - MAINTENANCE_DRIFT_LBS);
+              const bandTopY = yOf(goalLbs + maintenanceDriftLbs);
+              const bandBotY = yOf(goalLbs - maintenanceDriftLbs);
               // Minimum segment width (logical units) for the mode label
               // below to have room — a sliver segment near the view's edge
               // skips the label rather than clipping it.
@@ -6680,8 +6785,12 @@
             })}
 
             {/* + Note button — left margin, same row as the annotation pills, so
-                it never competes with the y-axis weight labels above it. */}
-            {isAdmin && (
+                it never competes with the y-axis weight labels above it.
+                Only in fit mode: in scrollMode this button lives in the
+                sticky overlay below instead, pinned to the unscrolled
+                viewport the same way the y-axis labels are, rather than
+                scrolling away with the rest of the chart. */}
+            {isAdmin && !scrollMode && (
               <g style={{ cursor: 'pointer' }} onClick={() => setAnnoModal('new')}
                  onMouseEnter={() => setAddBtnTip(true)} onMouseLeave={() => setAddBtnTip(false)}>
                 {/* Invisible larger hit target — the visible button is small, but stays easy to tap/click */}
@@ -6750,12 +6859,25 @@
               const wx = xOf(weightTip.ms);
               const wy = yOf(weightTip.lbs);
               const maintLabel = maintToggleLabel(weightTip.maint);
-              // Widened + heightened (with the same +7 bottom-padding
-              // convention as DoseChart's tooltip) only when the maintenance
-              // line is actually present — the long "…→ Weight loss mode"
-              // copy needs real room, but the common case shouldn't pay for it.
-              const TW = maintLabel ? 128 : (aggregate === 'daily' ? 68 : 80);
-              const TH = 30 + (maintLabel ? 11 : 0) + 7, TR = 4;
+              // Which goal applies on the hovered date — not just "right
+              // now": modeAtMs looks the date up against chartPeriods the
+              // same way the goal-line band itself is drawn, so scrubbing
+              // back into a past weight-loss stretch (or a past maintenance
+              // one) reports that period's own regime, not today's.
+              const tipMode = modeAtMs(weightTip.ms);
+              const modeGoalLabel = tipMode === 'maintenance'
+                ? `maintenance goal: ${goalLbs - maintenanceDriftLbs}–${goalLbs + maintenanceDriftLbs} lbs`
+                : `weight loss goal: ${goalLbs} lbs`;
+              const modeGoalColor = tipMode === 'maintenance' ? '#7fb2e8' : '#34c759';
+              // Widened now that the mode+goal line is always present (not
+              // just on the aggregate-dependent short lines above it), and
+              // heightened further — with the same +7 bottom-padding
+              // convention as DoseChart's tooltip — only when the
+              // maintenance-toggle line is also showing; its longer "…→
+              // Weight loss mode" copy needs real room, but the common case
+              // shouldn't pay for it.
+              const TW = maintLabel ? 128 : 100;
+              const TH = 40 + (maintLabel ? 10 : 0) + 7, TR = 4;
               const [wVisL, wVisR] = visibleLBound();
               const tx = Math.max(wVisL, Math.min(wx - TW / 2, wVisR - TW));
               const ty = Math.max(PAD.t + 2, wy - TH - 6);
@@ -6778,8 +6900,10 @@
                       ? `Week ${weeksSinceStart} · Day ${daysSinceStart}`
                       : `${weightTip.n} reading${weightTip.n === 1 ? '' : 's'} avg`}
                   </text>
+                  <text x={tx + TW/2} y={ty + 40} textAnchor="middle"
+                        fontSize="4" fontWeight="600" fill={modeGoalColor}>{modeGoalLabel}</text>
                   {maintLabel && (
-                    <text x={tx + TW/2} y={ty + 41} textAnchor="middle"
+                    <text x={tx + TW/2} y={ty + 50} textAnchor="middle"
                           fontSize="4.5" fontWeight="600" fill="#c7c7cc">{maintLabel}</text>
                   )}
                 </g>
@@ -6910,7 +7034,7 @@
                 goal marker just above it) isn't self-explanatory. Rendered
                 last, like the annotation popover above, so nothing else in
                 the chart paints over it. */}
-            {isAdmin && addBtnTip && (() => {
+            {isAdmin && !scrollMode && addBtnTip && (() => {
               const TW = 118, TH = 26, TR = 4;
               const tx = Math.max(2, Math.min(PAD.l / 2 - 10, VW - TW - 2));
               const ty = Math.max(PAD.t + 2, ANNO_ROW_Y - TH - 6);
@@ -8925,7 +9049,8 @@
 
     /* ─── Injection-day banner ───────────────────────────────────────────────── */
     function InjectionDayBanner({ rows, injections, injSchedule, calories, calorieTargets, intervalsCalories,
-                                   pendingSurvey, onSavePendingSurvey, doseHold, maintenanceMode, maintenanceSince }) {
+                                   pendingSurvey, onSavePendingSurvey, doseHold, maintenanceMode, maintenanceSince,
+                                   maintenanceDriftLbs = MAINTENANCE_DRIFT_LBS_DEFAULT }) {
       const [dismissedDate, setDismissedDate] = useState(
         () => localStorage.getItem(LS_POPOVER_DISMISS_KEY)
       );
@@ -8971,7 +9096,7 @@
       const maintGuidance = maintenanceMode
         ? maintenanceDoseGuidance(maintTwoWeekLoss, ds.weeklyDose,
             maintDaysSinceChange != null && maintDaysSinceChange < DOSE_MAINTENANCE_HOLD_DAYS, maintDaysSinceChange,
-            maintDaysSinceStart)
+            maintDaysSinceStart, maintenanceDriftLbs)
         : null;
       const displayG = maintenanceMode ? maintGuidance
         : doseHoldActive ? { action: 'stay', label: 'Holding at your dose', color: '#34c759', bg: '#f0fdf4' }
@@ -9104,6 +9229,7 @@
       const [weightAnnotations, setWeightAnnotations] = useState(lsLoadWeightAnnotations);
       const [goalLbs, setGoalLbs] = useState(lsLoadGoalLbs);
       const [heightIn, setHeightIn] = useState(lsLoadHeightIn);
+      const [maintenanceDriftLbs, setMaintenanceDriftLbs] = useState(lsLoadMaintDriftLbs);
       const [maintenanceHistory, setMaintenanceHistory] = useState(lsLoadMaintenanceHistory);
       const [bmrProfile, setBmrProfile] = useState(lsLoadBmrProfile);
       const [videos,      setVideos]      = useState([]);
@@ -9177,14 +9303,14 @@
       // Returns true/false so callers can commit local state only on a confirmed
       // write — a mutation must never appear to "succeed" locally while silently
       // failing to reach the shared Gist.
-      const writeToGist = async (newRows, newMeta, newInj, newCalories = calories, sched = injSchedule, targets = calorieTargets, protTargets = proteinTargets, newBp = bloodPressure, newAnnotations = weightAnnotations, newGoal = goalLbs, newHeight = heightIn, newMaintHistory = maintenanceHistory, newBmrProfile = bmrProfile) => {
+      const writeToGist = async (newRows, newMeta, newInj, newCalories = calories, sched = injSchedule, targets = calorieTargets, protTargets = proteinTargets, newBp = bloodPressure, newAnnotations = weightAnnotations, newGoal = goalLbs, newHeight = heightIn, newMaintHistory = maintenanceHistory, newBmrProfile = bmrProfile, newMaintDrift = maintenanceDriftLbs) => {
         const pat = localStorage.getItem(LS_GIST_PAT_KEY);
         if (!pat) {
           setGistOk(false); setGistMsg('Not logged in');
           return false;
         }
         try {
-          await patchGist(GIST_ID, pat, newRows, newMeta, newInj, sched, newCalories, targets, protTargets, newBp, intervalsActivities, newAnnotations, newGoal, newHeight, newMaintHistory, newBmrProfile);
+          await patchGist(GIST_ID, pat, newRows, newMeta, newInj, sched, newCalories, targets, protTargets, newBp, intervalsActivities, newAnnotations, newGoal, newHeight, newMaintHistory, newBmrProfile, newMaintDrift);
           setGistOk(true); setGistMsg('');
           return true;
         } catch (e) {
@@ -9203,13 +9329,14 @@
             if (result === null) {
               setGistOk(!!pat);
             } else {
-              const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile } = result;
+              const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile, maintenanceDriftLbs: gistMaintDrift } = result;
               if (sched) { setInjSchedule(sched); lsSaveSchedule(sched); }
               if (gistTargets) { setCalorieTargets(gistTargets); lsSaveCalorieTargets(gistTargets); }
               if (gistProtTargets) { setProteinTargets(gistProtTargets); lsSaveProteinTargets(gistProtTargets); }
               if (gistAnnotations) { setWeightAnnotations(gistAnnotations); lsSaveWeightAnnotations(gistAnnotations); }
               if (gistGoal) { setGoalLbs(gistGoal); lsSaveGoalLbs(gistGoal); }
               if (gistHeight) { setHeightIn(gistHeight); lsSaveHeightIn(gistHeight); }
+              if (gistMaintDrift) { setMaintenanceDriftLbs(gistMaintDrift); lsSaveMaintDriftLbs(gistMaintDrift); }
               if (gistMaintHistory) { setMaintenanceHistory(gistMaintHistory); lsSaveMaintenanceHistory(gistMaintHistory); }
               if (gistBmrProfile) { setBmrProfile(gistBmrProfile); lsSaveBmrProfile(gistBmrProfile); }
               if (pat) {
@@ -9258,7 +9385,7 @@
             setGistOk(true); setGistMsg('');
             showMsg('Gist initialized ✓');
           } else {
-            const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile } = result;
+            const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile, maintenanceDriftLbs: gistMaintDrift } = result;
             setRows(logbook); setMeta(m); setInjections(inj);
             if (sched) { setInjSchedule(sched); lsSaveSchedule(sched); }
             if (gistTargets) { setCalorieTargets(gistTargets); lsSaveCalorieTargets(gistTargets); }
@@ -9266,6 +9393,7 @@
             if (gistAnnotations) { setWeightAnnotations(gistAnnotations); lsSaveWeightAnnotations(gistAnnotations); }
             if (gistGoal) { setGoalLbs(gistGoal); lsSaveGoalLbs(gistGoal); }
             if (gistHeight) { setHeightIn(gistHeight); lsSaveHeightIn(gistHeight); }
+            if (gistMaintDrift) { setMaintenanceDriftLbs(gistMaintDrift); lsSaveMaintDriftLbs(gistMaintDrift); }
             if (gistMaintHistory) { setMaintenanceHistory(gistMaintHistory); lsSaveMaintenanceHistory(gistMaintHistory); }
             if (gistBmrProfile) { setBmrProfile(gistBmrProfile); lsSaveBmrProfile(gistBmrProfile); }
             lsSave(logbook, m); lsSaveInjections(inj);
@@ -9292,7 +9420,7 @@
           localStorage.setItem(LS_GIST_PAT_KEY, pat);
           setIsAdmin(true); setGistOk(true); setGistMsg('');
           if (result !== null) {
-            const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile } = result;
+            const { logbook, meta: m, injections: inj, injSchedule: sched, calories: gistCals, intervalsActivities: gistIcuActivities, calorieTargets: gistTargets, proteinTargets: gistProtTargets, bloodPressure: gistBp, weightAnnotations: gistAnnotations, goalLbs: gistGoal, heightIn: gistHeight, maintenanceHistory: gistMaintHistory, bmrProfile: gistBmrProfile, maintenanceDriftLbs: gistMaintDrift } = result;
             setRows(logbook); setMeta(m); setInjections(inj);
             if (sched) setInjSchedule(sched);
             if (gistTargets) setCalorieTargets(gistTargets);
@@ -9300,6 +9428,7 @@
             if (gistAnnotations) { setWeightAnnotations(gistAnnotations); lsSaveWeightAnnotations(gistAnnotations); }
             if (gistGoal) { setGoalLbs(gistGoal); lsSaveGoalLbs(gistGoal); }
             if (gistHeight) { setHeightIn(gistHeight); lsSaveHeightIn(gistHeight); }
+            if (gistMaintDrift) { setMaintenanceDriftLbs(gistMaintDrift); lsSaveMaintDriftLbs(gistMaintDrift); }
             if (gistMaintHistory) { setMaintenanceHistory(gistMaintHistory); lsSaveMaintenanceHistory(gistMaintHistory); }
             if (gistBmrProfile) { setBmrProfile(gistBmrProfile); lsSaveBmrProfile(gistBmrProfile); }
             lsSave(logbook, m); lsSaveInjections(inj);
@@ -9384,6 +9513,23 @@
           setSyncPending(false);
         }
       }, [rows, meta, injections, calories, injSchedule, calorieTargets, proteinTargets, bloodPressure, weightAnnotations, goalLbs]);
+
+      // A single current value, admin-only, 0.5 lb increments — see
+      // lsLoadMaintDriftLbs and WeightChart's inline editor. writeToGist is
+      // positional, so the two fields between heightIn and this one
+      // (maintenanceHistory/bmrProfile) have to be passed explicitly here
+      // rather than left to their own defaults, the way saveGoalLbs/
+      // saveHeightIn above get away with omitting everything after heightIn.
+      const saveMaintenanceDriftLbs = useCallback(async (newDrift) => {
+        setSyncPending(true);
+        try {
+          const ok = await writeToGist(rows, meta, injections, calories, injSchedule, calorieTargets, proteinTargets, bloodPressure, weightAnnotations, goalLbs, heightIn, maintenanceHistory, bmrProfile, newDrift);
+          if (ok) { setMaintenanceDriftLbs(newDrift); lsSaveMaintDriftLbs(newDrift); }
+          return ok;
+        } finally {
+          setSyncPending(false);
+        }
+      }, [rows, meta, injections, calories, injSchedule, calorieTargets, proteinTargets, bloodPressure, weightAnnotations, goalLbs, heightIn, maintenanceHistory, bmrProfile]);
 
       // Appends one entry to the append-only maintenanceHistory log — see
       // deriveMaintenanceState for how maintenanceMode/since/entryDose/periods
@@ -9885,7 +10031,7 @@
                               border: '.5px solid rgba(0,0,0,.08)' }}>
                   <WeightChart rows={rows} annotations={weightAnnotations} isAdmin={false}
                                goalLbs={goalLbs} heightIn={heightIn}
-                               maintenanceHistory={maintenanceHistory}
+                               maintenanceHistory={maintenanceHistory} maintenanceDriftLbs={maintenanceDriftLbs}
                                forceHideInjections />
                 </div>
               ) : (
@@ -10078,7 +10224,8 @@
               <InjectionDayBanner rows={rows} injections={injections} injSchedule={injSchedule}
                                   calories={calories} calorieTargets={calorieTargets} intervalsCalories={intervalsCalories}
                                   pendingSurvey={pendingSurvey} onSavePendingSurvey={savePendingSurvey} doseHold={doseHold}
-                                  maintenanceMode={maintState.maintenanceMode} maintenanceSince={maintState.maintenanceSince} />
+                                  maintenanceMode={maintState.maintenanceMode} maintenanceSince={maintState.maintenanceSince}
+                                  maintenanceDriftLbs={maintenanceDriftLbs} />
 
               {/* ── TIRZEPATIDE TAB ── */}
               <div style={{ display: activeTab==='tirz' ? undefined : 'none' }}>
@@ -10103,6 +10250,7 @@
               <div style={{ display: activeTab==='weight' ? undefined : 'none' }}>
               <GoalBanner rows={rows} goalLbs={goalLbs} injections={injections} injSchedule={injSchedule} isAdmin={isAdmin}
                           maintenanceHistory={maintenanceHistory} onToggleMaintenanceMode={toggleMaintenanceMode}
+                          maintenanceDriftLbs={maintenanceDriftLbs}
                           calorieTargets={calorieTargets} onSaveCalorieTargets={saveCalorieTargets}
                           heightIn={heightIn} bmrProfile={bmrProfile} onSaveBmrProfile={saveBmrProfile}
                           measuredTdee={measuredTdee} />
@@ -10118,6 +10266,7 @@
                              goalLbs={goalLbs} onSaveGoal={saveGoalLbs}
                              heightIn={heightIn} onSaveHeight={saveHeightIn}
                              maintenanceHistory={maintenanceHistory} onToggleMaintenanceMode={toggleMaintenanceMode}
+                             maintenanceDriftLbs={maintenanceDriftLbs} onSaveMaintenanceDriftLbs={saveMaintenanceDriftLbs}
                              deepLinkParams={deepLink?.tab === 'weight' ? deepLink.params : null} />
               </div>
 
@@ -10321,6 +10470,7 @@
                            calories={calories} calorieTargets={calorieTargets} onSaveCalorieTargets={saveCalorieTargets} intervalsCalories={intervalsCalories}
                            pendingSurvey={pendingSurvey} doseHold={doseHold} setDoseHold={setDoseHold}
                            maintenanceMode={maintState.maintenanceMode} maintenanceSince={maintState.maintenanceSince}
+                           maintenanceDriftLbs={maintenanceDriftLbs}
                            heightIn={heightIn} bmrProfile={bmrProfile} onSaveBmrProfile={saveBmrProfile}
                            measuredTdee={measuredTdee} />
                 <div style={{ display: 'flex', justifyContent: 'center', margin: '2px 0 10px' }}>
