@@ -13,7 +13,7 @@
     // we're looking at a stale cached copy, so force a real network fetch by
     // navigating to a URL the cache has never seen. Bumped on every deploy.
     (function () {
-      var BUILD_VERSION = '2026-11-25T13:30:05Z';
+      var BUILD_VERSION = '2026-11-27T18:57:54Z';
       try {
         fetch('version.json?_=' + Date.now(), { cache: 'no-store' })
           .then(function (res) { return res.ok ? res.json() : null; })
@@ -718,7 +718,7 @@
     async function fetchBodyScans() {
       try {
         const res = await fetch(
-          `https://api.github.com/repos/${GIST_USER}/Weight-Tracker/contents/body-scans?ref=github-pages-gist`,
+          `https://api.github.com/repos/${GIST_USER}/Weight-TrackerV1/contents/body-scans?ref=github-pages-gist`,
           { headers: { Accept: 'application/vnd.github.v3+json' } }
         );
         if (!res.ok) return [];
